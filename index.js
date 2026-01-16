@@ -7,8 +7,21 @@ app.use(express.json());
 const PORT = process.env.PORT || 3100;
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 
+app.get("/health", (req, res) => {
+  res.json({
+    status: "ok",
+    uptime: process.uptime(),
+    timestamp: Date.now()
+  });
+});
+
 if (!OPENAI_API_KEY) {
   console.error(JSON.stringify({ level: 'fatal', message: 'OPENAI_API_KEY is required' }));
+  process.exit(1);
+}
+
+if (!process.env.OPENAI_API_KEY) {
+  console.error("❌ OPENAI_API_KEY missing");
   process.exit(1);
 }
 
