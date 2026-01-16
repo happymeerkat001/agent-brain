@@ -1,0 +1,18 @@
+{
+  "name": "agent-brain",
+  "version": "1.0.0",
+  "description": "Minimal LLM evaluation service for PadSplit messaging",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "express": "^4.21.0",
+    "openai": "^4.77.0"
+  }
+}
