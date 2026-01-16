@@ -26,12 +26,6 @@ app.get("/health", (req, res) => {
   });
 });
 
-if (!OPENAI_API_KEY) {
-  console.error(JSON.stringify({ level: 'fatal', message: 'OPENAI_API_KEY is required' }));
-  process.exit(1);
-}
-
-
 const VALID_INTENTS = ['maintenance', 'payment', 'noise', 'general', 'unknown'];
 const APPROVAL_REQUIRED_INTENTS = ['maintenance', 'payment'];
 
