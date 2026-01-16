@@ -5,11 +5,11 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 
 function validateRequest(body) {
   const required = [
-    'correlationId',
+    'correlation_id',
     'source',
-    'houseId',
-    'tenantId',
-    'messageText'
+    'house_id',
+    'tenant_id',
+    'message_text'
   ];
 
   for (const key of required) {
@@ -18,8 +18,8 @@ function validateRequest(body) {
     }
   }
 
-  if (body.messageText.length > 2000) {
-    return 'messageText too long';
+  if (body.message_text.length > 2000) {
+    return 'message_text too long';
   }
 
   return null;
@@ -36,7 +36,7 @@ if (!OPENAI_API_KEY) {
 const app = express();
 app.use(express.json({ limit: '10kb' }));
 
-const PORT = process.env.PORT || 3100;
+const PORT = process.env.PORT || 3101;
 
 const openai = new OpenAI({ apiKey: OPENAI_API_KEY });
 
@@ -48,8 +48,18 @@ app.get("/health", (req, res) => {
   });
 });
 
-const VALID_INTENTS = ['maintenance', 'payment', 'noise', 'general', 'unknown'];
-const APPROVAL_REQUIRED_INTENTS = ['maintenance', 'payment'];
+const VALID_INTENTS = ['maintenance', 'billing', 'general', 'unknown'];
+const APPROVAL_REQUIRED_INTENTS = ['maintenance', 'billing'];
+
+const HIGH_RISK_KEYWORDS = [
+  'lawyer', 'sue', 'legal', 'threat', 'police',
+  'urgent', 'emergency', 'fire', 'flood', 'gas leak', 'dangerous'
+];
+
+const containsHighRiskLanguage = (text) => {
+  const lower = text.toLowerCase();
+  return HIGH_RISK_KEYWORDS.some(keyword => lower.includes(keyword));
+};
 
 const log = (level, message, data = {}) => {
   console.log(JSON.stringify({ level, message, timestamp: new Date().toISOString(), ...data }));
@@ -61,16 +71,15 @@ Analyze the tenant message and respond with STRICT JSON only. No markdown, no ex
 
 Required JSON format:
 {
-  "intent": "<one of: maintenance, payment, noise, general, unknown>",
+  "intent": "<one of: maintenance, billing, general, unknown>",
   "confidence": <number between 0 and 1>,
   "draftReply": "<polite, calm response suitable for PadSplit tenants>"
 }
 
 Intent definitions:
 - maintenance: repair requests, broken items, facility issues, appliance problems
-- payment: rent questions, billing, fees, payment methods, due dates
-- noise: noise complaints, neighbor disputes, quiet hours
-- general: greetings, thanks, move-in/out questions, general inquiries
+- billing: rent questions, payment issues, fees, charges, due dates, account balance
+- general: greetings, thanks, move-in/out questions, noise complaints, general inquiries
 - unknown: cannot determine intent
 
 Guidelines for draftReply:
@@ -100,19 +109,30 @@ app.post('/evaluate-message', async (req, res) => {
   if (error) {
     return res.status(400).json({
       error,
-      correlationId: req.body?.correlationId ?? 'unknown'
+      correlation_id: req.body?.correlation_id ?? 'unknown'
     });
   }
 
-  const { correlationId, source, houseId, tenantId, messageText } = req.body;
+  const { correlation_id, source, house_id, tenant_id, message_text } = req.body;
 
-  log('info', 'Received evaluation request', { correlationId, source, houseId, tenantId });
+  log('info', 'Received evaluation request', { correlation_id, source, house_id, tenant_id });
 
   try {
-    const llmResult = await evaluateMessage(messageText, correlationId);
+    const llmResult = await evaluateMessage(message_text, correlation_id);
+    const isHighRisk = containsHighRiskLanguage(message_text);
 
-    const needsApproval = APPROVAL_REQUIRED_INTENTS.includes(llmResult.intent);
-    const riskLevel = needsApproval ? 'high' : 'low';
+    // Determine needsApproval
+    const needsApproval = isHighRisk || APPROVAL_REQUIRED_INTENTS.includes(llmResult.intent);
+
+    // Determine riskLevel
+    let riskLevel;
+    if (isHighRisk || llmResult.intent === 'maintenance') {
+      riskLevel = 'high';
+    } else if (llmResult.intent === 'billing' || llmResult.confidence < 0.7) {
+      riskLevel = 'medium';
+    } else {
+      riskLevel = 'low';
+    }
 
     const response = {
       needsApproval,
@@ -120,24 +140,25 @@ app.post('/evaluate-message', async (req, res) => {
       confidence: llmResult.confidence,
       draftReply: llmResult.draftReply,
       riskLevel,
-      correlationId
+      correlation_id
     };
 
     log('info', 'Evaluation complete', {
-      correlationId,
+      correlation_id,
       intent: response.intent,
       needsApproval,
-      riskLevel
+      riskLevel,
+      isHighRisk
     });
 
     return res.json(response);
   } catch (err) {
-    log('error', 'Evaluation failed', { correlationId, error: err.message });
-    return res.status(500).json({ error: err.message, correlationId });
+    log('error', 'Evaluation failed', { correlation_id, error: err.message });
+    return res.status(500).json({ error: err.message, correlation_id });
   }
 });
 
-const evaluateMessage = async (messageText, correlationId) => {
+const evaluateMessage = async (messageText, correlation_id) => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
 
@@ -153,7 +174,7 @@ const evaluateMessage = async (messageText, correlationId) => {
     }, { signal: controller.signal });
 
     const raw = completion.choices[0]?.message?.content || '';
-    log('debug', 'LLM raw response', { correlationId, raw });
+    log('debug', 'LLM raw response', { correlation_id, raw });
 
     const cleaned = raw.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
 
