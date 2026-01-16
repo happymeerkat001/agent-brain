@@ -3,6 +3,28 @@ import OpenAI from "openai";
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 
+function validateRequest(body) {
+  const required = [
+    'correlationId',
+    'source',
+    'houseId',
+    'tenantId',
+    'messageText'
+  ];
+
+  for (const key of required) {
+    if (!body[key] || typeof body[key] !== 'string') {
+      return `Invalid or missing field: ${key}`;
+    }
+  }
+
+  if (body.messageText.length > 2000) {
+    return 'messageText too long';
+  }
+
+  return null;
+}
+
 if (!OPENAI_API_KEY) {
   console.error(JSON.stringify({
     level: "fatal",
@@ -12,7 +34,7 @@ if (!OPENAI_API_KEY) {
 }
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '10kb' }));
 
 const PORT = process.env.PORT || 3100;
 
@@ -73,51 +95,22 @@ const validateLLMResponse = (parsed) => {
   return { valid: true };
 };
 
-const evaluateMessage = async (messageText, correlationId) => {
-  const completion = await openai.chat.completions.create({
-    model: 'gpt-4.1-mini',
-    messages: [
-      { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: `Tenant message: ${messageText}` }
-    ],
-    temperature: 0.3,
-    max_tokens: 500
-  });
-
-  const raw = completion.choices[0]?.message?.content || '';
-  log('debug', 'LLM raw response', { correlationId, raw });
-
-  // Strip markdown code blocks if present
-  const cleaned = raw.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-
-  let parsed;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch (e) {
-    throw new Error(`Failed to parse LLM response as JSON: ${e.message}`);
-  }
-
-  const validation = validateLLMResponse(parsed);
-  if (!validation.valid) {
-    throw new Error(`LLM response validation failed: ${validation.error}`);
-  }
-
-  return parsed;
-};
-
 app.post('/evaluate-message', async (req, res) => {
-  const { correlationId, source, houseId, tenantId, messageText } = req.body;
-
-  if (!correlationId || !messageText) {
-    return res.status(400).json({ error: 'correlationId and messageText are required' });
+  const error = validateRequest(req.body);
+  if (error) {
+    return res.status(400).json({
+      error,
+      correlationId: req.body?.correlationId ?? 'unknown'
+    });
   }
+
+  const { correlationId, source, houseId, tenantId, messageText } = req.body;
 
   log('info', 'Received evaluation request', { correlationId, source, houseId, tenantId });
 
   try {
     const llmResult = await evaluateMessage(messageText, correlationId);
 
-    // Apply business rules in code
     const needsApproval = APPROVAL_REQUIRED_INTENTS.includes(llmResult.intent);
     const riskLevel = needsApproval ? 'high' : 'low';
 
@@ -130,7 +123,12 @@ app.post('/evaluate-message', async (req, res) => {
       correlationId
     };
 
-    log('info', 'Evaluation complete', { correlationId, intent: response.intent, needsApproval, riskLevel });
+    log('info', 'Evaluation complete', {
+      correlationId,
+      intent: response.intent,
+      needsApproval,
+      riskLevel
+    });
 
     return res.json(response);
   } catch (err) {
@@ -139,8 +137,61 @@ app.post('/evaluate-message', async (req, res) => {
   }
 });
 
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok' });
+const evaluateMessage = async (messageText, correlationId) => {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const completion = await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user', content: `Tenant message: ${messageText}` }
+      ],
+      temperature: 0.3,
+      max_tokens: 500
+    }, { signal: controller.signal });
+
+    const raw = completion.choices[0]?.message?.content || '';
+    log('debug', 'LLM raw response', { correlationId, raw });
+
+    const cleaned = raw.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+
+    let parsed;
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch {
+      throw new Error('LLM returned invalid JSON');
+    }
+    const validation = validateLLMResponse(parsed);
+
+    if (!validation.valid) {
+      throw new Error(`LLM response validation failed: ${validation.error}`);
+    }
+
+    return parsed;
+  } finally {
+    clearTimeout(timeout);
+  }
+};
+
+process.on('SIGTERM', () => {
+  log('info', 'Shutting down');
+  process.exit(0);
+});
+
+process.on('unhandledRejection', (reason) => {
+  log('error', 'Unhandled Rejection', {
+    reason: String(reason),
+  });
+});
+
+process.on('uncaughtException', (err) => {
+  log('fatal', 'Uncaught Exception', {
+    error: err.message,
+    stack: err.stack,
+  });
+  process.exit(1);
 });
 
 app.listen(PORT, () => {
