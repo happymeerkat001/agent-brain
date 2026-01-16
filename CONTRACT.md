@@ -10,7 +10,7 @@ Content-Type: application/json
 
 | Field | Type | Required | Constraints |
 |-------|------|----------|-------------|
-| `correlation_id` | string | yes | non-empty |
+| `correlation_id` | string | no | auto-generated if missing |
 | `source` | string | yes | non-empty |
 | `house_id` | string | yes | non-empty |
 | `tenant_id` | string | yes | non-empty |

@@ -5,12 +5,12 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 
 function validateRequest(body) {
   const required = [
-    'correlation_id',
     'source',
     'house_id',
     'tenant_id',
     'message_text'
   ];
+  // correlation_id is optional - auto-generated if missing
 
   for (const key of required) {
     if (!body[key] || typeof body[key] !== 'string') {
@@ -113,7 +113,8 @@ app.post('/evaluate-message', async (req, res) => {
     });
   }
 
-  const { correlation_id, source, house_id, tenant_id, message_text } = req.body;
+  const { source, house_id, tenant_id, message_text } = req.body;
+  const correlation_id = req.body.correlation_id || `auto-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
   log('info', 'Received evaluation request', { correlation_id, source, house_id, tenant_id });
 
