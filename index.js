@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from "express";
 import OpenAI from "openai";
 
@@ -122,25 +123,30 @@ app.post('/evaluate-message', async (req, res) => {
     const llmResult = await evaluateMessage(message_text, correlation_id);
     const isHighRisk = containsHighRiskLanguage(message_text);
 
-    // Determine needsApproval
-    const needsApproval = isHighRisk || APPROVAL_REQUIRED_INTENTS.includes(llmResult.intent);
-
-    // Determine riskLevel
+    // Determine riskLevel (must be computed before needsApproval)
     let riskLevel;
-    if (isHighRisk || llmResult.intent === 'maintenance') {
+    if (isHighRisk) {
       riskLevel = 'high';
-    } else if (llmResult.intent === 'billing' || llmResult.confidence < 0.7) {
+    } else if (llmResult.intent === 'maintenance') {
+      riskLevel = 'high';
+    } else if (llmResult.intent === 'billing') {
+      riskLevel = 'medium';
+    } else if (llmResult.confidence < 0.7) {
       riskLevel = 'medium';
     } else {
       riskLevel = 'low';
     }
 
+    // Determine needsApproval
+    const needsApproval = riskLevel === 'high';
+
+    // Response: exactly 6 fields per contract
     const response = {
-      needsApproval,
       intent: llmResult.intent,
       confidence: llmResult.confidence,
-      draftReply: llmResult.draftReply,
+      needsApproval,
       riskLevel,
+      draftReply: llmResult.draftReply,
       correlation_id
     };
 
