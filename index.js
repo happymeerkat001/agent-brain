@@ -1,8 +1,14 @@
 import 'dotenv/config';
 import express from "express";
 import OpenAI from "openai";
+import { mkdir, readFile, writeFile } from 'fs/promises';
+import { join } from 'path';
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+
+// Conversation memory constants
+const DATA_DIR = join(process.cwd(), 'data', 'conversations');
+const MAX_HISTORY = 10;
 
 function validateRequest(body) {
   const required = [
@@ -66,15 +72,66 @@ const log = (level, message, data = {}) => {
   console.log(JSON.stringify({ level, message, timestamp: new Date().toISOString(), ...data }));
 };
 
-const SYSTEM_PROMPT = `You are a message classifier for PadSplit, a property management platform.
+// ─────────────────────────────────────────────────────────────
+// Conversation Memory Helpers
+// ─────────────────────────────────────────────────────────────
 
-Analyze the tenant message and respond with STRICT JSON only. No markdown, no explanation.
+const getConversationPath = (house_id, tenant_id) => {
+  return join(DATA_DIR, house_id, `${tenant_id}.json`);
+};
+
+const loadConversation = async (house_id, tenant_id) => {
+  const filePath = getConversationPath(house_id, tenant_id);
+  try {
+    const data = await readFile(filePath, 'utf8');
+    return JSON.parse(data);
+  } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    log('warn', 'Failed to load conversation', { house_id, tenant_id, error: err.message });
+    return [];
+  }
+};
+
+const saveConversation = async (house_id, tenant_id, messages) => {
+  const filePath = getConversationPath(house_id, tenant_id);
+  const dir = join(DATA_DIR, house_id);
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(filePath, JSON.stringify(messages, null, 2));
+  } catch (err) {
+    log('error', 'Failed to save conversation', { house_id, tenant_id, error: err.message });
+  }
+};
+
+const appendToConversation = async (house_id, tenant_id, role, content) => {
+  const conversation = await loadConversation(house_id, tenant_id);
+  conversation.push({
+    role,
+    content,
+    timestamp: new Date().toISOString()
+  });
+  // Cap history length
+  if (conversation.length > MAX_HISTORY) {
+    conversation.splice(0, conversation.length - MAX_HISTORY);
+  }
+  await saveConversation(house_id, tenant_id, conversation);
+  return conversation;
+};
+
+// ─────────────────────────────────────────────────────────────
+
+const SYSTEM_PROMPT = `You are a message classifier for PadSplit, a property management platform.
+You will receive the tenant's current message and their recent conversation history.
+
+Analyze the message IN CONTEXT of the conversation history and respond with STRICT JSON only.
 
 Required JSON format:
 {
+  "requires_human_approval": <boolean>,
   "intent": "<one of: maintenance, billing, general, unknown>",
   "confidence": <number between 0 and 1>,
-  "draftReply": "<polite, calm response suitable for PadSplit tenants>"
+  "auto_reply": "<polite response OR null if requires_human_approval is true>",
+  "reason": "<brief explanation of your decision>"
 }
 
 Intent definitions:
@@ -83,15 +140,33 @@ Intent definitions:
 - general: greetings, thanks, move-in/out questions, noise complaints, general inquiries
 - unknown: cannot determine intent
 
-Guidelines for draftReply:
+Escalation rules (set requires_human_approval to true):
+- Emergencies (fire, flood, gas leak, safety hazards)
+- Legal threats or mentions of lawyers/police
+- Repeated unresolved issues (tenant mentions same problem again in history)
+- Billing disputes or payment conflicts
+- Angry or frustrated tone indicating unresolved prior issue
+- Low confidence (< 0.7)
+
+Auto-reply rules (set requires_human_approval to false):
+- Simple acknowledgements or thanks
+- General status inquiries with clear answers
+- First-time non-emergency maintenance reports (acknowledge receipt)
+- High confidence general questions
+
+Guidelines for auto_reply:
 - Be professional and empathetic
 - Keep responses concise (2-3 sentences)
 - Do not make promises about timelines
-- Do not provide specific financial amounts`;
+- Do not provide specific financial amounts
+- Set to null if requires_human_approval is true`;
 
 const validateLLMResponse = (parsed) => {
   if (!parsed || typeof parsed !== 'object') {
     return { valid: false, error: 'Response is not an object' };
+  }
+  if (typeof parsed.requires_human_approval !== 'boolean') {
+    return { valid: false, error: 'requires_human_approval must be boolean' };
   }
   if (!VALID_INTENTS.includes(parsed.intent)) {
     return { valid: false, error: `Invalid intent: ${parsed.intent}` };
@@ -99,8 +174,11 @@ const validateLLMResponse = (parsed) => {
   if (typeof parsed.confidence !== 'number' || parsed.confidence < 0 || parsed.confidence > 1) {
     return { valid: false, error: `Invalid confidence: ${parsed.confidence}` };
   }
-  if (typeof parsed.draftReply !== 'string' || parsed.draftReply.length < 10) {
-    return { valid: false, error: 'Invalid or too short draftReply' };
+  if (parsed.auto_reply !== null && typeof parsed.auto_reply !== 'string') {
+    return { valid: false, error: 'auto_reply must be string or null' };
+  }
+  if (typeof parsed.reason !== 'string' || parsed.reason.length < 3) {
+    return { valid: false, error: 'reason must be a non-empty string' };
   }
   return { valid: true };
 };
