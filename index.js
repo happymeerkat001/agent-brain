@@ -56,17 +56,6 @@ app.get("/health", (req, res) => {
 });
 
 const VALID_INTENTS = ['maintenance', 'billing', 'general', 'unknown'];
-const APPROVAL_REQUIRED_INTENTS = ['maintenance', 'billing'];
-
-const HIGH_RISK_KEYWORDS = [
-  'lawyer', 'sue', 'legal', 'threat', 'police',
-  'urgent', 'emergency', 'fire', 'flood', 'gas leak', 'dangerous'
-];
-
-const containsHighRiskLanguage = (text) => {
-  const lower = text.toLowerCase();
-  return HIGH_RISK_KEYWORDS.some(keyword => lower.includes(keyword));
-};
 
 const log = (level, message, data = {}) => {
   console.log(JSON.stringify({ level, message, timestamp: new Date().toISOString(), ...data }));
@@ -198,42 +187,35 @@ app.post('/evaluate-message', async (req, res) => {
   log('info', 'Received evaluation request', { correlation_id, source, house_id, tenant_id });
 
   try {
-    const llmResult = await evaluateMessage(message_text, correlation_id);
-    const isHighRisk = containsHighRiskLanguage(message_text);
+    // 1. Load existing conversation history
+    const history = await loadConversation(house_id, tenant_id);
 
-    // Determine riskLevel (must be computed before needsApproval)
-    let riskLevel;
-    if (isHighRisk) {
-      riskLevel = 'high';
-    } else if (llmResult.intent === 'maintenance') {
-      riskLevel = 'high';
-    } else if (llmResult.intent === 'billing') {
-      riskLevel = 'medium';
-    } else if (llmResult.confidence < 0.7) {
-      riskLevel = 'medium';
-    } else {
-      riskLevel = 'low';
+    // 2. Append tenant message to history
+    const updatedHistory = await appendToConversation(house_id, tenant_id, 'tenant', message_text);
+
+    // 3. Call LLM with conversation context
+    const llmResult = await evaluateMessage(message_text, updatedHistory, correlation_id);
+
+    // 4. If auto_reply provided, append assistant response to history
+    if (llmResult.auto_reply) {
+      await appendToConversation(house_id, tenant_id, 'assistant', llmResult.auto_reply);
     }
 
-    // Determine needsApproval
-    const needsApproval = riskLevel === 'high';
-
-    // Response: exactly 6 fields per contract
+    // 5. Build response
     const response = {
+      requires_human_approval: llmResult.requires_human_approval,
       intent: llmResult.intent,
       confidence: llmResult.confidence,
-      needsApproval,
-      riskLevel,
-      draftReply: llmResult.draftReply,
+      auto_reply: llmResult.auto_reply,
+      reason: llmResult.reason,
       correlation_id
     };
 
     log('info', 'Evaluation complete', {
       correlation_id,
       intent: response.intent,
-      needsApproval,
-      riskLevel,
-      isHighRisk
+      requires_human_approval: response.requires_human_approval,
+      has_auto_reply: !!response.auto_reply
     });
 
     return res.json(response);
@@ -243,16 +225,30 @@ app.post('/evaluate-message', async (req, res) => {
   }
 });
 
-const evaluateMessage = async (messageText, correlation_id) => {
+const evaluateMessage = async (messageText, conversationHistory, correlation_id) => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
 
   try {
+    // Format conversation history for the model
+    let historyText = '';
+    if (conversationHistory.length > 1) {
+      // Exclude the current message (last in array) since we'll add it separately
+      const priorMessages = conversationHistory.slice(0, -1);
+      historyText = 'Here is the recent conversation history, in order:\n\n' +
+        priorMessages.map(msg =>
+          `[${msg.timestamp}] ${msg.role.toUpperCase()}: ${msg.content}`
+        ).join('\n') +
+        '\n\n---\n\n';
+    }
+
+    const userContent = historyText + `Current tenant message: ${messageText}`;
+
     const completion = await openai.chat.completions.create({
       model: 'gpt-4o-mini',
       messages: [
         { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: `Tenant message: ${messageText}` }
+        { role: 'user', content: userContent }
       ],
       temperature: 0.3,
       max_tokens: 500

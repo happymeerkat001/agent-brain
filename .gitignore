@@ -1,3 +1,21 @@
-node_modules
+# Environment
 .env
+.env.*
+
+# Runtime data (conversation memory)
+data/
+data/**
+
+# Logs & exports
+*.log
+*.csv
+
+# OS / editor noise
 .DS_Store
+.vscode/
+
+# Claude / local tooling
+.claude/
+
+node_modules
+data/conversations/*.json
